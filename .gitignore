@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.installed.cfg
+*.egg
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# uv
+.python-version
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Data (large files, scraped raw HTML)
+data/raw/
+*.html
+*.htm
+
+# But keep parsed JSONL
+!data/parsed/*.jsonl
+!data/eval/*.jsonl
+
+# Logs
+*.log
+logs/
+
+# Database
+*.db
+*.sqlite
+
+# Notebooks
+.ipynb_checkpoints/
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# mypy
+.mypy_cache/
+
+# Ruff
+.ruff_cache/
+
+# Models (large)
+*.gguf
+*.safetensors
+*.bin
+models/
+
+# OS
+Thumbs.db
