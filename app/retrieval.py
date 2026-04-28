@@ -2,6 +2,7 @@
 
 Day 4 — combines pgvector cosine similarity with trigram text search,
 merges results via Reciprocal Rank Fusion (RRF), and returns top-k.
+Phase 2.1 Day 2 — BM25-style reranker for near-miss conversion.
 """
 
 import asyncio
@@ -118,7 +119,10 @@ THAI_STOPWORDS: frozenset[str] = frozenset({
     "ถ้า", "ไม่", "ยัง", "อยู่", "เรา", "นี้", "ก็", "แต่", "หรือไม่",
     "ว่า", "จาก", "โดย", "มา", "ไป", "เมื่อ", "หรือเปล่า", "อย่างไร",
     "แบบ", "ไหน", "คะ", "ครับ", "ค่ะ", "นะ", "เลย", "ด้วย",
-    "และ", "กัน", "ถูก", "แค่", "ยัง", "ดี", "สิ",
+    "และ", "กัน", "ถูก", "แค่", "ดี", "สิ",
+    # High-frequency words that add noise to keyword matching
+    "คน", "อยาก", "เรื่อง", "ขึ้น", "กี่", "ตอน", "เท่าไหร่",
+    "ผิด", "ไหร่", "โดน", "หนัก", "เท่าไร",
 })
 
 # Minimum keyword length to avoid single-char noise
@@ -134,7 +138,7 @@ def extract_keywords(query: str) -> list[str]:
     3. Each fragment becomes a keyword for ILIKE matching
 
     Examples:
-      "ค่าชดเชยเลิกจ้าง" -> ["ค่าชดเชย", "เลิกจ้าง"]  (split by removing none, but original stays)
+      "ค่าชดเชยเลิกจ้าง" -> ["ค่าชดเชยเลิกจ้าง"]
       "ละเมิดคืออะไร"    -> ["ละเมิด"]  (คือ, อะไร removed)
       "ค่าชดเชย เลิกจ้าง" -> ["ค่าชดเชย", "เลิกจ้าง"]
     """
@@ -278,25 +282,134 @@ def reciprocal_rank_fusion(
 
 
 # ---------------------------------------------------------------------------
-# Reranker (placeholder)
+# Reranker — multi-signal scoring (CPU-friendly, no extra deps)
 # ---------------------------------------------------------------------------
 
-# TODO: Add cross-encoder reranker (e.g. BGE-reranker-v2-m3) in Phase 2.
-# Current approach: use RRF score as final ranking.
-# The reranker would take (query, passage) pairs and produce a relevance
-# score, improving precision at the cost of latency (~100-300ms on CPU).
+# Boost for candidates that appeared in both vector and text search.
+# These have both semantic and keyword relevance — a strong signal.
+RERANK_DUAL_SOURCE_BOOST = 0.15
+
+# Boost for candidates where ALL query keywords match (full coverage).
+# Partial matches get no boost to avoid noisy keyword displacement.
+RERANK_FULL_KEYWORD_BOOST = 0.10
+
+# BM25 hyperparameters for term-frequency scoring
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+
+def _bm25_score_section(
+    keywords: list[str], section_text: str, *, k1: float = BM25_K1,
+    b: float = BM25_B, avg_dl: float = 300.0,
+) -> float:
+    """Compute a BM25-like relevance score for a single section.
+
+    Uses standard BM25 term-frequency saturation without IDF (we don't have
+    corpus-level stats in the reranker — only the top-N candidates).
+    """
+    text_lower = section_text.lower()
+    dl = len(text_lower)
+    if dl == 0:
+        return 0.0
+
+    score = 0.0
+    for kw in keywords:
+        tf = text_lower.count(kw.lower())
+        if tf == 0:
+            continue
+        numerator = tf * (k1 + 1)
+        denominator = tf + k1 * (1 - b + b * dl / avg_dl)
+        score += numerator / denominator
+
+    return score
+
+
+def _keyword_match_ratio(keywords: list[str], section_text: str) -> float:
+    """Fraction of query keywords that appear at least once in the section."""
+    if not keywords:
+        return 0.0
+    text_lower = section_text.lower()
+    matched = sum(1 for kw in keywords if kw.lower() in text_lower)
+    return matched / len(keywords)
 
 
 def rerank(
-    _query: str,
+    query: str,
     candidates: list[tuple[int, str, str, str, str, float]],
     top_k: int = 5,
+    *,
+    dual_source_ids: frozenset[int] | None = None,
 ) -> list[tuple[int, str, str, str, str, float]]:
-    """Rerank candidates — currently a no-op passthrough.
+    """Rerank candidates using multi-signal scoring.
 
-    TODO(Phase 2): Replace with cross-encoder reranker for better precision.
+    Operates on the top-N candidates from hybrid retrieval (after RRF merge).
+    Uses conservative boost-only signals to avoid displacing good vector
+    results:
+
+    1. **Dual-source boost**: sections found by BOTH vector and text search
+       get a boost (they have semantic + keyword relevance).
+    2. **Full-keyword boost**: sections matching ALL query keywords get a
+       small boost (high precision signal, avoids partial-match noise).
+    3. **BM25 tiebreaker**: among sections with similar RRF scores, higher
+       BM25 wins — but the weight is tiny to prevent keyword-noise
+       displacement.
+
+    Final score = normalized_rrf + dual_boost + full_kw_boost + bm25_micro
     """
-    return candidates[:top_k]
+    if not candidates:
+        return []
+
+    keywords = extract_keywords(query)
+    if dual_source_ids is None:
+        dual_source_ids = frozenset()
+
+    # Compute average doc length across candidates for BM25
+    avg_dl = (
+        sum(len(c[3]) for c in candidates) / len(candidates)
+        if candidates
+        else 300.0
+    )
+
+    # Gather scores
+    rrf_scores = [c[5] for c in candidates]
+    max_rrf = max(rrf_scores) if rrf_scores else 1.0
+    if max_rrf == 0:
+        max_rrf = 1.0
+
+    bm25_raw = [
+        _bm25_score_section(keywords, c[3], avg_dl=avg_dl) if keywords else 0.0
+        for c in candidates
+    ]
+    max_bm25 = max(bm25_raw) if bm25_raw else 1.0
+    if max_bm25 == 0:
+        max_bm25 = 1.0
+
+    scored: list[tuple[float, int, tuple[int, str, str, str, str, float]]] = []
+    for i, candidate in enumerate(candidates):
+        doc_id = candidate[0]
+        section_text = candidate[3]
+        norm_rrf = rrf_scores[i] / max_rrf
+
+        # Signal 1: dual-source boost
+        dual_boost = RERANK_DUAL_SOURCE_BOOST if doc_id in dual_source_ids else 0.0
+
+        # Signal 2: high-keyword-coverage boost (at least 75% keywords match)
+        kw_ratio = _keyword_match_ratio(keywords, section_text) if keywords else 0.0
+        full_kw_boost = RERANK_FULL_KEYWORD_BOOST if kw_ratio >= 0.75 else 0.0
+
+        # Signal 3: BM25 micro-boost (tiebreaker only, 0.03 max)
+        bm25_micro = 0.03 * (bm25_raw[i] / max_bm25)
+
+        final = norm_rrf + dual_boost + full_kw_boost + bm25_micro
+        scored.append((final, i, candidate))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+
+    result: list[tuple[int, str, str, str, str, float]] = []
+    for final_score, _idx, (doc_id, law, sec, txt, url, _old_score) in scored[:top_k]:
+        result.append((doc_id, law, sec, txt, url, final_score))
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -307,8 +420,8 @@ def rerank(
 async def hybrid_retrieve(
     query: str,
     top_k: int = 5,
-    vector_candidates: int = 20,
-    text_candidates: int = 20,
+    vector_candidates: int = 40,
+    text_candidates: int = 40,
 ) -> RetrievalResult:
     """Run the full hybrid retrieval pipeline.
 
@@ -316,7 +429,7 @@ async def hybrid_retrieve(
     2. Vector search (cosine similarity, pgvector)
     3. Text search (trigram, GIN index)
     4. Merge via Reciprocal Rank Fusion (k=60)
-    5. Rerank (no-op for now) and return top_k
+    5. BM25-style rerank and return top_k
     """
     start = time.time()
 
@@ -337,8 +450,13 @@ async def hybrid_retrieve(
     # Step 4: Merge via RRF
     merged = reciprocal_rank_fusion(vec_results, txt_results)
 
-    # Step 5: Rerank (currently passthrough) and take top_k
-    final = rerank(query, merged, top_k=top_k)
+    # Compute dual-source IDs (sections in both vector and text results)
+    vec_ids = frozenset(r[0] for r in vec_results)
+    txt_ids = frozenset(r[0] for r in txt_results)
+    dual_ids = vec_ids & txt_ids
+
+    # Step 5: Multi-signal rerank and take top_k
+    final = rerank(query, merged, top_k=top_k, dual_source_ids=dual_ids)
 
     elapsed_ms = (time.time() - start) * 1000
 
