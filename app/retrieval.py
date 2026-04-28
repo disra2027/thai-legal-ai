@@ -5,6 +5,7 @@ merges results via Reciprocal Rank Fusion (RRF), and returns top-k.
 """
 
 import asyncio
+import re
 import time
 from typing import Annotated
 
@@ -106,33 +107,125 @@ async def vector_search(
 
 
 # ---------------------------------------------------------------------------
-# Text search (ILIKE + trigram scoring via GIN index)
+# Text search (multi-keyword ILIKE with match scoring)
 # ---------------------------------------------------------------------------
 
-# Thai trigram similarity scores are very low (max ~0.24), so the `%`
-# operator (default threshold 0.3) returns nothing. Instead, use ILIKE
-# for filtering and similarity() for ranking — the GIN trigram index
-# still accelerates the ILIKE pattern matching.
-_TEXT_SQL = text("""
-    SELECT id, law_name, section_label, text, source_url,
-           similarity(text, :query) AS trgm_sim
-    FROM law_sections
-    WHERE text ILIKE '%' || :query || '%'
-    ORDER BY trgm_sim DESC
-    LIMIT :k
-""")
+# Thai stopwords to filter out from queries — common particles, pronouns,
+# and question words that add noise to keyword search.
+THAI_STOPWORDS: frozenset[str] = frozenset({
+    "ไหม", "ได้", "คือ", "อะไร", "มี", "ต้อง", "ทำ", "บ้าง",
+    "หรือ", "ที่", "ของ", "ใน", "จะ", "ให้", "กับ", "แล้ว", "เป็น",
+    "ถ้า", "ไม่", "ยัง", "อยู่", "เรา", "นี้", "ก็", "แต่", "หรือไม่",
+    "ว่า", "จาก", "โดย", "มา", "ไป", "เมื่อ", "หรือเปล่า", "อย่างไร",
+    "แบบ", "ไหน", "คะ", "ครับ", "ค่ะ", "นะ", "เลย", "ด้วย",
+    "และ", "กัน", "ถูก", "แค่", "ยัง", "ดี", "สิ",
+})
+
+# Minimum keyword length to avoid single-char noise
+MIN_KEYWORD_LENGTH = 2
+
+
+def extract_keywords(query: str) -> list[str]:
+    """Extract search keywords from a Thai query.
+
+    Thai text often lacks spaces between words, so this function:
+    1. Strips embedded stopwords from the query text
+    2. Splits remaining text on spaces
+    3. Each fragment becomes a keyword for ILIKE matching
+
+    Examples:
+      "ค่าชดเชยเลิกจ้าง" -> ["ค่าชดเชย", "เลิกจ้าง"]  (split by removing none, but original stays)
+      "ละเมิดคืออะไร"    -> ["ละเมิด"]  (คือ, อะไร removed)
+      "ค่าชดเชย เลิกจ้าง" -> ["ค่าชดเชย", "เลิกจ้าง"]
+    """
+    raw = query.strip()
+
+    # Step 1: Remove embedded stopwords (both standalone and inline)
+    # Sort by length descending to remove longer stopwords first
+    cleaned = raw
+    for sw in sorted(THAI_STOPWORDS, key=len, reverse=True):
+        cleaned = cleaned.replace(sw, " ")
+
+    # Normalize whitespace
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    keywords: list[str] = []
+
+    # Step 2: Split on spaces and collect meaningful tokens
+    tokens = cleaned.split()
+    for t in tokens:
+        if len(t) >= MIN_KEYWORD_LENGTH and t not in keywords:
+            keywords.append(t)
+
+    # Step 3: If original query (minus stopwords) forms a single
+    # meaningful term, ensure it's included as-is for exact matching
+    if len(keywords) == 0 and len(cleaned) >= MIN_KEYWORD_LENGTH:
+        keywords.append(cleaned)
+
+    return keywords
+
+
+def _build_keyword_sql(num_keywords: int) -> str:
+    """Build dynamic SQL for multi-keyword ILIKE search.
+
+    For each keyword, adds a CASE expression that scores 1 if the
+    keyword is found via ILIKE. The total match_count is the sum.
+    """
+    case_parts: list[str] = []
+    for i in range(num_keywords):
+        case_parts.append(
+            f"CASE WHEN text ILIKE '%' || :kw{i} || '%' THEN 1 ELSE 0 END"
+        )
+    match_expr = " + ".join(case_parts)
+
+    # WHERE clause: at least one keyword must match
+    where_parts = [f"text ILIKE '%' || :kw{i} || '%'" for i in range(num_keywords)]
+    where_clause = " OR ".join(where_parts)
+
+    return f"""
+        SELECT id, law_name, section_label, text, source_url,
+               ({match_expr}) AS match_count
+        FROM law_sections
+        WHERE {where_clause}
+        ORDER BY match_count DESC, id
+        LIMIT :k
+    """
 
 
 async def text_search(
     query: str, top_k: int = 20
 ) -> list[tuple[int, str, str, str, str, float]]:
-    """Retrieve top_k sections by text match (ILIKE) ranked by trigram similarity."""
+    """Retrieve top_k sections by multi-keyword text match.
+
+    Splits the query into keywords, searches for each via ILIKE,
+    and scores sections by number of matching keywords.
+    Returns results normalized so max score = 1.0.
+    """
+    keywords = extract_keywords(query)
+    if not keywords:
+        return []
+
+    sql_str = _build_keyword_sql(len(keywords))
+    params: dict[str, str | int] = {"k": top_k}
+    for i, kw in enumerate(keywords):
+        params[f"kw{i}"] = kw
+
     async with async_session() as session:
-        result = await session.execute(_TEXT_SQL, {"query": query, "k": top_k})
-        return [
-            (r.id, r.law_name, r.section_label, r.text, r.source_url, r.trgm_sim)
+        result = await session.execute(text(sql_str), params)
+        rows = [
+            (r.id, r.law_name, r.section_label, r.text, r.source_url, r.match_count)
             for r in result
         ]
+
+    if not rows:
+        return []
+
+    # Normalize score: match_count / total_keywords
+    max_possible = len(keywords)
+    return [
+        (row_id, law_name, section_label, txt, url, count / max_possible)
+        for row_id, law_name, section_label, txt, url, count in rows
+    ]
 
 
 # ---------------------------------------------------------------------------
