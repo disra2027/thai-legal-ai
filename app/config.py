@@ -28,8 +28,9 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="local")
 
     # Embedding
-    embedding_model: str = Field(default="BAAI/bge-m3")
-    embedding_device: str = Field(default="cuda")
+    embedding_model: str = Field(default="intfloat/multilingual-e5-small")
+    embedding_dim: int = Field(default=384, description="Embedding vector dimensions")
+    embedding_device: str = Field(default="cpu")
 
     # Reranker
     reranker_model: str = Field(default="BAAI/bge-reranker-v2-m3")
