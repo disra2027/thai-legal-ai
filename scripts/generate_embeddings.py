@@ -46,8 +46,8 @@ COMMIT_EVERY = 100
 def _build_embedding_text(row: LawSectionRow) -> str:
     """Build the text to embed for a law section.
 
-    For E5 models, passage text should be prefixed with "passage: ".
-    Includes law name + hierarchy + section text for richer context.
+    BGE-M3: no prefix needed. E5: needs "passage: " prefix.
+    Detect model family and apply prefix accordingly.
     """
     parts: list[str] = [row.law_name, row.section_label]
     if row.chapter:
@@ -55,7 +55,11 @@ def _build_embedding_text(row: LawSectionRow) -> str:
     if row.heading:
         parts.append(row.heading)
     parts.append(row.text)
-    return "passage: " + " — ".join(parts)
+    text = " — ".join(parts)
+    # E5 models need prefix, BGE-M3 does not
+    if "e5" in settings.embedding_model.lower():
+        return "passage: " + text
+    return text
 
 
 async def fetch_null_embedding_rows() -> list[tuple[int, str]]:

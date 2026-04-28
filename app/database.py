@@ -70,7 +70,7 @@ class LawSectionRow(Base):
     last_amended: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     # Vector embedding — nullable, populated in Day 3
-    embedding = mapped_column(Vector(384), nullable=True)
+    embedding = mapped_column(Vector(1024), nullable=True)
 
     # --- Table-level indexes ---
     __table_args__ = (

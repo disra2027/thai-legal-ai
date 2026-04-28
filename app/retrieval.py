@@ -71,11 +71,13 @@ def get_embedding_model() -> SentenceTransformer:
 def encode_query(query: str) -> list[float]:
     """Encode a query string into an embedding vector.
 
-    Uses "query: " prefix per E5 convention.
+    E5 models need "query: " prefix. BGE-M3 does not.
     """
     model = get_embedding_model()
+    # E5 needs prefix, BGE-M3 does not
+    text = f"query: {query}" if "e5" in settings.embedding_model.lower() else query
     vec = model.encode(
-        [f"query: {query}"], normalize_embeddings=True, show_progress_bar=False
+        [text], normalize_embeddings=True, show_progress_bar=False
     )
     return vec[0].tolist()
 

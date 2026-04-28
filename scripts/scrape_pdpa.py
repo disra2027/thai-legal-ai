@@ -21,7 +21,6 @@ from rich.console import Console
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.config import settings  # noqa: E402
 
 console = Console()
 
@@ -64,10 +63,7 @@ async def scrape_pdpa_sections() -> list[dict[str, object]]:
                 continue
 
             num_str = match.group(1).translate(THAI_DIGITS)
-            if "/" in num_str:
-                section_num = int(num_str.split("/")[0])
-            else:
-                section_num = int(num_str)
+            section_num = int(num_str.split("/")[0]) if "/" in num_str else int(num_str)
 
             # Remove footnote markers like [1], [2]
             clean_text = re.sub(r"\[\d+\]", "", text)
